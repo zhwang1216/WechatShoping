@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>对账成本 - 微信小店对账与利润核算系统</title>
 <link rel="stylesheet" href="/static/style.css">
+<style>
+.recon-triage{display:flex;gap:8px;flex-wrap:wrap}.recon-triage button.active{background:var(--primary);color:#fff;border-color:var(--primary)}
+</style>
 </head>
 <body>
 <!--@app-shell-->
@@ -19,6 +22,17 @@
   </div>
 
   <div class="stat-grid" id="stat-grid"></div>
+
+  <div class="card">
+    <div class="card-head" style="align-items:center"><div><h3 style="margin:0">处理队列</h3><div class="hint">先处理待确认和无法匹配项；自动匹配结果仅供复核。</div></div>
+      <div class="recon-triage" id="recon-triage">
+        <button class="btn secondary" type="button" data-triage="">全部</button>
+        <button class="btn secondary" type="button" data-triage="auto">自动匹配</button>
+        <button class="btn secondary" type="button" data-triage="pending">待人工确认</button>
+        <button class="btn secondary" type="button" data-triage="unmatched">无法匹配</button>
+      </div>
+    </div>
+  </div>
 
   <div class="card">
     <div class="filter-grid">
@@ -41,6 +55,7 @@
       <div class="head-actions">
         <span class="hint" id="last-recon"></span>
         <span class="hint" id="table-hint"></span>
+        <button class="btn" id="btn-batch-confirm" type="button" disabled>批量确认匹配</button>
         <button class="btn secondary" id="btn-batch-cost" type="button" disabled>批量修改成本</button>
         <button class="btn" id="btn-run">执行对账</button>
         <button class="btn secondary" id="btn-export">导出当前筛选</button>
@@ -49,7 +64,7 @@
     <div class="table-wrap">
       <table id="recon-table">
         <thead><tr>
-          <th class="oc-pick"><input type="checkbox" id="oc-check-all" aria-label="选择本页可改成本的订单"></th>
+          <th class="oc-pick"><input type="checkbox" id="oc-check-all" aria-label="选择本页可批量处理的订单"></th>
           <th>订单号</th><th>时间</th><th>匹配状态</th><th>匹配方式</th>
           <th class="num">明细数</th><th class="num">微信实收</th><th class="num">供货实收</th>
           <th class="num">金额差异</th><th class="num">数量差</th>
@@ -81,9 +96,11 @@
 <script src="/static/store_scope.js"></script>
 <script src="/static/filter_system.js"></script>
 <script>
-const STATE = { page: 1, size: 50, options: null };
+const STATE = { page: 1, size: 50, options: null,
+  triage: new URLSearchParams(location.search).get("triage") || "" };
 let currentRows = [];
 const selectedOrders = new Map();
+const selectedSuspected = new Map();
 
 const MF = new MonthFilter({
   container: "month-filter",
@@ -142,6 +159,7 @@ function queryStr() {
   if (v("f-order-id")) p.set("order_id", v("f-order-id"));
   if (v("f-status")) p.set("match_status", v("f-status"));
   if (v("f-anomaly")) p.set("anomaly_type", v("f-anomaly"));
+  if (STATE.triage) p.set("triage", STATE.triage);
   return p.toString();
 }
 
@@ -152,14 +170,15 @@ async function load() {
   tbody.innerHTML = "";
   try {
     const data = await API.get(`/api/reconciliation?${queryStr()}`);
-    renderStats(data.statistics);
+    renderStats(data.all_statistics || data.statistics);
+    renderTriage(data.all_statistics || data.statistics);
     state.innerHTML = "";
     currentRows = data.results || [];
     if (!currentRows.length) {
       state.innerHTML = `<div class="empty-state"><div class="icon">🔗</div>暂无对账结果<br><span style="font-size:12px">请先在「数据导入」页导入微信订单与供应商成本 Excel，再点击「执行对账」</span></div>`;
     } else {
       tbody.innerHTML = currentRows.map((r, i) => `<tr>
-        <td class="oc-pick">${shouldShowOrderCost(r) ? `<input type="checkbox" class="oc-check" data-i="${i}" aria-label="选择订单 ${esc(r.order_id)}"${selectedOrders.has(orderKey(r)) ? " checked" : ""}>` : ""}</td>
+        <td class="oc-pick">${shouldShowSuspected(r) ? `<input type="checkbox" class="sc-check" data-i="${i}" aria-label="选择疑似匹配订单 ${esc(r.order_id)}"${selectedSuspected.has(orderKey(r)) ? " checked" : ""}>` : shouldShowOrderCost(r) ? `<input type="checkbox" class="oc-check" data-i="${i}" aria-label="选择订单 ${esc(r.order_id)}"${selectedOrders.has(orderKey(r)) ? " checked" : ""}>` : ""}</td>
         <td class="oc-order" title="${esc(r.order_id || r.supplier_order_key || "")}"><span class="oc-order-text">${esc(r.order_id || `(供货) ${r.supplier_order_key || ""}`)}</span></td>
         <td>${fmtTime(r.order_time)}</td>
         <td>${matchBadge(r.match_status)}</td>
@@ -182,6 +201,7 @@ async function load() {
     }
     document.getElementById("table-hint").textContent = data.total ? `第 ${data.page}/${data.pages} 页` : "";
     syncBatchCostButton();
+    syncBatchConfirmButton();
     renderPager(document.getElementById("pager"), data, {
       onPage: p => { STATE.page = p; load(); },
       onSize: s => { STATE.size = s; STATE.page = 1; load(); },
@@ -205,6 +225,21 @@ function renderStats(s) {
     ["重复风险", s.duplicate_risk, "warn"],
     ["不可用于利润", s.profit_blocked, "warn"],
   ].map(([l, v, c]) => `<div class="stat-item"><div class="label">${l}</div><div class="value ${c}">${v}</div></div>`).join("");
+}
+
+function renderTriage(s) {
+  const counts = {
+    "": s.total || 0,
+    auto: s.matched || 0,
+    pending: s.suspected || 0,
+    unmatched: (s.unmatched_order || 0) + (s.unmatched_supplier || 0),
+  };
+  const labels = {"": "全部", auto: "自动匹配", pending: "待人工确认", unmatched: "无法匹配"};
+  document.querySelectorAll("#recon-triage [data-triage]").forEach(btn => {
+    const key = btn.dataset.triage;
+    btn.classList.toggle("active", key === STATE.triage);
+    btn.textContent = `${labels[key]}（${counts[key] || 0}）`;
+  });
 }
 
 function runReconcile() {
@@ -439,6 +474,11 @@ function shouldShowOrderCost(r) {
     && !(r.supplier_record_ids || []).length);
 }
 
+function shouldShowSuspected(r) {
+  return !!(r.order_id && r.match_status === "suspected"
+    && (r.supplier_record_ids || []).length);
+}
+
 function orderKey(r) {
   return encodeURIComponent(r.store_id || "") + "|" + encodeURIComponent(r.order_id);
 }
@@ -453,19 +493,63 @@ function rememberOrder(r) {
   });
 }
 
+function rememberSuspected(r) {
+  selectedSuspected.set(orderKey(r), {
+    order_id: r.order_id,
+    target_store_id: r.store_id || "",
+  });
+}
+
 function syncBatchCostButton() {
   const btn = document.getElementById("btn-batch-cost");
   const n = selectedOrders.size;
   if (!btn) return;
   btn.disabled = n === 0;
   btn.textContent = n ? `批量修改成本（${n}）` : "批量修改成本";
+  syncCheckAll();
+}
+
+function syncBatchConfirmButton() {
+  const btn = document.getElementById("btn-batch-confirm");
+  const n = selectedSuspected.size;
+  btn.disabled = n === 0;
+  btn.textContent = n ? `批量确认匹配（${n}）` : "批量确认匹配";
+  syncCheckAll();
+}
+
+function syncCheckAll() {
   const all = document.getElementById("oc-check-all");
   if (!all) return;
-  const boxes = Array.from(document.querySelectorAll(".oc-check"));
+  const boxes = Array.from(document.querySelectorAll(".oc-check, .sc-check"));
   const checked = boxes.filter(cb => cb.checked).length;
   all.checked = boxes.length > 0 && checked === boxes.length;
   all.indeterminate = checked > 0 && checked < boxes.length;
   all.disabled = boxes.length === 0;
+}
+
+function openBatchConfirm() {
+  const rows = Array.from(selectedSuspected.values());
+  if (!rows.length) { toast("请先选择疑似匹配订单", "error"); return; }
+  openModal({
+    title: `批量确认匹配（${rows.length}）`, width: 560,
+    bodyHtml: `<p class="page-desc" style="margin:0 0 10px">将按当前辅助匹配关系确认这 ${rows.length} 条订单。系统会先校验全部订单状态和成本占用，任一条不符合条件则整批不写入。</p>
+      <div class="filter-item"><label>成本粒度确认（可选）</label><select id="bc-granularity"><option value="">不确认</option><option value="order_level">订单级：同额多行只扣一次</option><option value="line_level">行级：各明细行分别累加</option></select></div>
+      <div class="filter-item"><label>确认原因（审计记录）</label><input id="bc-note" placeholder="例如：已核对订单号与快递单"></div>
+      <div class="formula-box" style="max-height:150px;overflow:auto">${rows.map(r => esc(r.order_id)).join("、")}</div>`,
+    actions: [
+      { text: "取消", kind: "secondary", onClick: () => {} },
+      { text: "确认全部", kind: "primary", onClick: async () => {
+          const data = await API.post("/api/reconciliation/batch-confirm", {
+            items: rows,
+            cost_granularity: document.getElementById("bc-granularity").value || undefined,
+            note: document.getElementById("bc-note").value.trim() || undefined,
+          });
+          selectedSuspected.clear();
+          toast(`已确认 ${data.count || rows.length} 条匹配关系`, "success");
+          await load();
+        } },
+    ],
+  });
 }
 
 function moneyOk(text) {
@@ -811,29 +895,51 @@ async function submitModify(orderId) {
 
 document.getElementById("btn-run").onclick = runReconcile;
 document.getElementById("btn-batch-cost").onclick = openBatchCost;
+document.getElementById("btn-batch-confirm").onclick = openBatchConfirm;
 document.getElementById("oc-check-all").addEventListener("change", e => {
   const on = e.target.checked;
   currentRows.forEach(r => {
-    if (!shouldShowOrderCost(r)) return;
-    if (on) rememberOrder(r);
-    else selectedOrders.delete(orderKey(r));
+    if (shouldShowSuspected(r)) {
+      if (on) rememberSuspected(r);
+      else selectedSuspected.delete(orderKey(r));
+    } else if (shouldShowOrderCost(r)) {
+      if (on) rememberOrder(r);
+      else selectedOrders.delete(orderKey(r));
+    }
   });
-  document.querySelectorAll(".oc-check").forEach(cb => { cb.checked = on; });
+  document.querySelectorAll(".oc-check, .sc-check").forEach(cb => { cb.checked = on; });
   syncBatchCostButton();
+  syncBatchConfirmButton();
 });
 document.querySelector("#recon-table tbody").addEventListener("change", e => {
-  const cb = e.target.closest(".oc-check");
+  const cb = e.target.closest(".oc-check, .sc-check");
   if (!cb) return;
   const r = currentRows[Number(cb.dataset.i)];
   if (!r) return;
-  if (cb.checked) rememberOrder(r);
+  if (cb.classList.contains("sc-check")) {
+    if (cb.checked) rememberSuspected(r);
+    else selectedSuspected.delete(orderKey(r));
+  } else if (cb.checked) rememberOrder(r);
   else selectedOrders.delete(orderKey(r));
   syncBatchCostButton();
+  syncBatchConfirmButton();
+});
+document.querySelectorAll("#recon-triage [data-triage]").forEach(btn => {
+  btn.onclick = () => {
+    STATE.triage = btn.dataset.triage;
+    document.getElementById("f-status").value = "";
+    STATE.page = 1;
+    const q = new URLSearchParams(location.search);
+    if (STATE.triage) q.set("triage", STATE.triage); else q.delete("triage");
+    history.replaceState(null, "", location.pathname + (q.toString() ? `?${q}` : ""));
+    load();
+  };
 });
 document.getElementById("btn-query").onclick = () => { STATE.page = 1; load(); };
 document.getElementById("btn-reset").onclick = () => {
   ["f-order-id", "f-status", "f-anomaly"].forEach(id =>
-    document.getElementById(id).value = "");
+  document.getElementById(id).value = "");
+  STATE.triage = "";
   STATE.page = 1;
   MF.reset();
 };

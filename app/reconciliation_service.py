@@ -617,6 +617,71 @@ class ReconciliationService:
         }, operator=operator)
         return rec
 
+    def validate_suspected_confirmations(self, order_ids):
+        """批量确认前的只读校验，确保整批不会因状态或成本冲突半途失败。"""
+        if not isinstance(order_ids, list) or not order_ids:
+            raise ReconcileServiceError("请至少选择一条疑似匹配订单")
+        if len(order_ids) != len(set(order_ids)):
+            raise ReconcileServiceError("批量确认中存在重复订单")
+
+        results = self.repo.read("reconciliation_results")["records"]
+        costs = {c.get("record_id") for c in self.repo.read("supplier_costs")["records"]}
+        by_order = {r.get("order_id"): r for r in results
+                    if r.get("record_type") == "order_match" and r.get("order_id")}
+        manual_owner = {}
+        for r in results:
+            if r.get("record_type") != "order_match" or r.get("match_method") != "manual":
+                continue
+            for supplier_id in r.get("supplier_record_ids") or []:
+                manual_owner[supplier_id] = r.get("order_id")
+
+        selected_supplier_ids = {}
+        plans = []
+        for order_id in order_ids:
+            if not isinstance(order_id, str) or not order_id:
+                raise ReconcileServiceError("批量确认中的 order_id 必须为非空字符串")
+            record = by_order.get(order_id)
+            if record is None:
+                raise OrderNotFoundError(f"对账记录不存在: {order_id}")
+            if record.get("match_status") != "suspected":
+                raise ReconcileServiceError(
+                    f"订单 {order_id} 当前不是疑似匹配，无法批量确认")
+            supplier_ids = list(dict.fromkeys(record.get("supplier_record_ids") or []))
+            if not supplier_ids:
+                raise ReconcileServiceError(f"订单 {order_id} 没有可确认的供应商成本记录")
+            for supplier_id in supplier_ids:
+                if supplier_id not in costs:
+                    raise SupplierRecordNotFoundError(
+                        f"供应商成本记录不存在: {supplier_id}")
+                owner = manual_owner.get(supplier_id)
+                if owner and owner != order_id:
+                    raise ManualMatchConflictError(
+                        f"成本记录 {supplier_id} 已被订单 {owner} 的人工匹配占用")
+                previous = selected_supplier_ids.get(supplier_id)
+                if previous and previous != order_id:
+                    raise ManualMatchConflictError(
+                        f"成本记录 {supplier_id} 同时被订单 {previous} 与 {order_id} 选中")
+                selected_supplier_ids[supplier_id] = order_id
+            plans.append((order_id, supplier_ids))
+        return plans
+
+    def batch_confirm_suspected(self, order_ids, cost_granularity=None,
+                                note=None, operator="admin"):
+        """批量确认当前疑似匹配，所有记录先通过只读校验后才开始写入。"""
+        plans = self.validate_suspected_confirmations(order_ids)
+        records = []
+        for order_id, supplier_ids in plans:
+            records.append(self.manual_match(
+                order_id, supplier_ids, action="confirm",
+                cost_granularity=cost_granularity, note=note,
+                operator=operator))
+        self.op_log.append("reconciliation.batch_confirm", detail={
+            "order_ids": [order_id for order_id, _ in plans],
+            "count": len(records), "cost_granularity": cost_granularity,
+            "note": note,
+        }, operator=operator)
+        return records
+
     # ==================== 人工修改业务字段 ====================
     def _assert_modifiable(self, order_id):
         """锁定校验：已匹配订单拒绝人工修改"""
@@ -1124,11 +1189,16 @@ class ReconciliationService:
 
     # ==================== 查询与导出 ====================
     def list_results(self, start=None, end=None, order_id=None, match_status=None,
-                     anomaly_type=None, page=1, size=50):
+                     match_statuses=None, anomaly_type=None, page=1, size=50):
         records = [self._init_data_source(r) for r in self.repo.read("reconciliation_results")["records"]
                    if r.get("record_type") == "order_match"]
-        rows = self._filter_rows(records, start=start, end=end, order_id=order_id,
-                                  match_status=match_status, anomaly_type=anomaly_type)
+        all_rows = self._filter_rows(
+            records, start=start, end=end, order_id=order_id,
+            anomaly_type=anomaly_type)
+        rows = self._filter_rows(
+            records, start=start, end=end, order_id=order_id,
+            match_status=match_status, match_statuses=match_statuses,
+            anomaly_type=anomaly_type)
         total = len(rows)
         start_idx = (page - 1) * size
         return {
@@ -1136,6 +1206,7 @@ class ReconciliationService:
             "pages": (total + size - 1) // size,
             "results": rows[start_idx:start_idx + size],
             "statistics": self._stats_of(rows),
+            "all_statistics": self._stats_of(all_rows),
         }
 
     def export_excel(self, operator="admin", **filters):
@@ -1672,13 +1743,15 @@ class ReconciliationService:
 
     @staticmethod
     def _filter_rows(records, start=None, end=None, order_id=None,
-                     match_status=None, anomaly_type=None):
+                     match_status=None, match_statuses=None, anomaly_type=None):
         rows = []
         for r in records:
             if order_id and (r.get("order_id") != order_id
                              and r.get("supplier_order_key") != order_id):
                 continue
             if match_status and r.get("match_status") != match_status:
+                continue
+            if match_statuses and r.get("match_status") not in match_statuses:
                 continue
             if anomaly_type and anomaly_type not in (r.get("exception_codes") or []):
                 continue

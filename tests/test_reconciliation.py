@@ -261,6 +261,32 @@ class TestReconciliation(unittest.TestCase):
         # 疑似候选记录不再被判定为孤儿
         self.assertEqual(self._find_anomaly("SUP-777", "UNMATCHED_SUPPLIER_COST"), [])
 
+    def test_06a_triage_and_batch_confirm_suspected(self):
+        """三态筛选返回正确范围；批量确认将疑似匹配转为人工确认并留审计。"""
+        status, resp = self._get("/api/reconciliation?triage=pending&size=100")
+        self.assertEqual(status, 200)
+        self.assertEqual([r["order_id"] for r in resp["data"]["results"]], ["O1005"])
+        self.assertEqual(resp["data"]["all_statistics"]["suspected"], 1)
+
+        status, resp = self._post("/api/reconciliation/batch-confirm", {
+            "items": [{"order_id": "O1005", "target_store_id": self.member_store}],
+            "note": "批量复核辅助候选",
+        })
+        self.assertEqual(status, 200, resp)
+        self.assertEqual(resp["data"]["count"], 1)
+        rec = self._result_of("O1005")
+        self.assertEqual(rec["match_status"], "manual_confirmed")
+        self.assertEqual(rec["manual_review"]["history"][-1]["note"], "批量复核辅助候选")
+
+        status, resp = self._get("/api/reconciliation?triage=pending&size=100")
+        self.assertEqual(status, 200)
+        self.assertEqual(resp["data"]["total"], 0)
+
+        status, resp = self._post("/api/reconciliation/batch-confirm", {
+            "items": [{"order_id": "O1005", "target_store_id": self.member_store}],
+        })
+        self.assertEqual(status, 400, resp)
+
     # ---------- 金额差异 / 数量差异 / 成本缺失 ----------
     def test_07_differences_and_missing(self):
         r6 = self._result_of("O1006")

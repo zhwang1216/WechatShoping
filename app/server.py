@@ -1323,6 +1323,8 @@ class ReconcileServer:
             return self._handle_reconciliation_run(handler, body, None)
         if path == "/api/reconciliation/manual-order-cost":
             return self._handle_reconciliation_manual_order_cost(handler, body)
+        if path == "/api/reconciliation/batch-confirm":
+            return self._handle_reconciliation_batch_confirm(handler, body)
         if path == "/api/profit/recalculate":
             return self._handle_profit_recalculate(handler, body, None)
         if path == "/api/import/confirm":
@@ -2846,10 +2848,20 @@ class ReconcileServer:
 
     def _reconciliation_filters(self, qs):
         start, end = self._time_filter(qs)
+        triage = qs.get("triage", [None])[0] or None
+        triage_statuses = {
+            "auto": ("matched",),
+            "pending": ("suspected",),
+            "unmatched": ("unmatched_order", "unmatched_supplier"),
+        }
+        if triage and triage not in triage_statuses:
+            raise ApiError("triage 仅支持 auto / pending / unmatched",
+                           code=400, http_status=400)
         return {
             "start": start, "end": end,
             "order_id": qs.get("order_id", [None])[0] or None,
             "match_status": qs.get("match_status", [None])[0] or None,
+            "match_statuses": triage_statuses.get(triage),
             "anomaly_type": qs.get("anomaly_type", [None])[0] or None,
         }
 
@@ -2894,6 +2906,42 @@ class ReconcileServer:
             order_id, sids, action=action, cost_granularity=gran,
             note=body.get("note"), operator=self._operator(handler))
         handler._send(ApiResponse.ok(record, message="人工确认已保存"))
+
+    def _handle_reconciliation_batch_confirm(self, handler, body):
+        items = body.get("items")
+        if not isinstance(items, list) or not items:
+            raise ApiError("items 必须是非空数组", code=400, http_status=400)
+        if len(items) > 100:
+            raise ApiError("单次最多批量确认 100 条", code=400, http_status=400)
+        granularity = body.get("cost_granularity") or None
+        if granularity not in (None, "order_level", "line_level"):
+            raise ApiError("cost_granularity 仅支持 order_level / line_level",
+                           code=400, http_status=400)
+        note = body.get("note") or "批量确认疑似匹配"
+        if not isinstance(note, str):
+            raise ApiError("note 必须是字符串", code=400, http_status=400)
+
+        groups = {}
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("order_id"), str) \
+                    or not item["order_id"]:
+                raise ApiError("items 每项需包含非空 order_id", code=400, http_status=400)
+            target = item.get("target_store_id") or body.get("target_store_id") or None
+            bundle = self._write_target(handler, {"target_store_id": target})
+            groups.setdefault(id(bundle), {"bundle": bundle, "order_ids": []})["order_ids"].append(
+                item["order_id"])
+
+        # 所有分组先通过只读校验，再开始落盘，避免常见业务错误造成半批成功。
+        for group in groups.values():
+            group["bundle"].reconciler.validate_suspected_confirmations(
+                group["order_ids"])
+        records = []
+        for group in groups.values():
+            records.extend(group["bundle"].reconciler.batch_confirm_suspected(
+                group["order_ids"], cost_granularity=granularity, note=note,
+                operator=self._operator(handler)))
+        handler._send(ApiResponse.ok({"count": len(records), "records": records},
+                                     message="批量确认已保存"))
 
     def _handle_reconciliation_manual_modify(self, handler, body, bundle):
         order_id = body.get("order_id")
