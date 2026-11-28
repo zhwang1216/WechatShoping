@@ -98,6 +98,7 @@ const SS = new StoreScope({
 
 const STATUS_META = {
   matched: ["已匹配", "green"], manual_confirmed: ["人工确认", "blue"],
+  manual_cost: ["手工成本", "blue"],
   suspected: ["疑似匹配", "orange"], unmatched_order: ["未匹配订单", "red"],
   unmatched_supplier: ["未匹配成本", "red"],
 };
@@ -198,6 +199,7 @@ function renderStats(s) {
     ["对账记录", s.total, ""],
     ["已匹配", s.matched, ""],
     ["人工确认", s.manual_confirmed, ""],
+    ["手工成本", s.manual_cost || 0, ""],
     ["疑似匹配（待确认）", s.suspected, "warn"],
     ["未匹配订单 / 成本", `${s.unmatched_order} / ${s.unmatched_supplier}`, "warn"],
     ["重复风险", s.duplicate_risk, "warn"],
@@ -216,7 +218,7 @@ async function doRunReconcile() {
     const r = await API.post("/api/reconciliation/run", SS.writeTarget());
     const s = r.summary;
     document.getElementById("last-recon").textContent =
-      `最近对账：${r.reconciliation_id}（${s.matched + s.manual_confirmed} 已匹配 / ${s.suspected} 疑似 / ${s.unmatched_order} 未匹配订单 / ${s.unmatched_supplier} 未匹配成本）`;
+      `最近对账：${r.reconciliation_id}（${s.matched + s.manual_confirmed} 已匹配 / ${s.manual_cost || 0} 手工成本 / ${s.suspected} 疑似 / ${s.unmatched_order} 未匹配订单 / ${s.unmatched_supplier} 未匹配成本）`;
     toast(`对账完成：新增异常 ${r.anomalies_created} 条，自动关闭 ${r.anomalies_auto_resolved} 条`, "success");
     STATE.page = 1;
     await load();
@@ -421,7 +423,8 @@ async function loadOptions() {
 
 function shouldShowModify(r) {
   return r.order_id && r.match_status &&
-    (r.match_status === "unmatched_order" || r.match_status === "suspected") &&
+    (r.match_status === "unmatched_order" || r.match_status === "manual_cost"
+      || r.match_status === "suspected") &&
     (r.exception_codes || []).length > 0;
 }
 
@@ -431,7 +434,8 @@ function shouldShowManualCost(r) {
 }
 
 function shouldShowOrderCost(r) {
-  return !!(r.order_id && r.match_status === "unmatched_order"
+  return !!(r.order_id
+    && (r.match_status === "unmatched_order" || r.match_status === "manual_cost")
     && !(r.supplier_record_ids || []).length);
 }
 
@@ -473,7 +477,7 @@ function openOrderCost(i) {
   if (!r || !shouldShowOrderCost(r)) return;
   const mc = r.manual_cost || {};
   openModal({
-    title: "修改未匹配订单成本",
+    title: "修改订单成本",
     width: 460,
     bodyHtml: `
       <div class="detail-section">
@@ -565,7 +569,7 @@ function refreshBatchTotals() {
 function openBatchCost() {
   const rows = Array.from(selectedOrders.values());
   if (!rows.length) {
-    toast("请先勾选未匹配订单", "error");
+    toast("请先勾选要修改成本的订单", "error");
     return;
   }
   const bodyRows = rows.map((r, i) => `<div class="oc-batch-row" data-oc-row="${i}">

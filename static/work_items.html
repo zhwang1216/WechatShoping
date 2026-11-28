@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>经营待办 - 微信小店对账与利润核算系统</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+.work-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:16px 0}.work-summary .kpi-card{margin:0}.work-list{display:grid;gap:10px}.work-item{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center;border:1px solid var(--border);border-left:4px solid var(--primary);border-radius:8px;padding:14px 15px;background:var(--card-bg,#fff)}.work-item.high{border-left-color:var(--danger,#dc2626)}.work-item.warn{border-left-color:var(--warning,#d97706)}.work-title{font-weight:650;font-size:15px}.work-desc{font-size:13px;color:var(--text-light);margin-top:5px;line-height:1.5}.work-meta{font-size:12px;color:var(--text-light);margin-top:7px}.work-count{text-align:right;font-size:22px;font-weight:700}.work-count-label{font-size:12px;color:var(--text-light);font-weight:400}.work-actions{margin-top:9px}@media(max-width:640px){.work-item{grid-template-columns:1fr}.work-count{text-align:left}.work-summary{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<!--@app-shell-->
+  <div class="page-head">
+    <div class="page-title">经营待办</div>
+    <div class="page-desc">汇总当前范围内需要人工处理的业务事项，按风险等级与影响金额排序。处理完成后会自动从待办中消失。</div>
+  </div>
+  <div class="card">
+    <div class="list-filters"><div id="month-filter"></div><div id="store-scope"></div></div>
+  </div>
+  <div id="work-area"><div class="loading-state"><div class="spinner"></div>加载中…</div></div>
+</div>
+</div>
+<script src="/static/api.js"></script>
+<script src="/static/auth_nav.js"></script>
+<script src="/static/sidebar.js"></script>
+<script src="/static/month_filter.js"></script>
+<script src="/static/store_scope.js"></script>
+<script src="/static/filter_system.js"></script>
+<script>
+const MF = new MonthFilter({container: "month-filter", timeLabel: "订单/导入/异常各自的发生时间", onChange: () => load()});
+const SS = new StoreScope({container: "store-scope", onChange: () => load()});
+
+function query() { return FilterSystem.toSearchParams(MF, SS); }
+function money(v) { return v == null ? "影响金额待核对" : `影响金额 ¥${fmtMoney(v)}`; }
+function level(item) { return item.priority >= 90 ? "high" : item.priority >= 70 ? "warn" : ""; }
+function destination(raw) {
+  const [path, rawQuery = ""] = raw.split("?");
+  const p = new URLSearchParams(rawQuery);
+  Object.entries(MF.getParams()).forEach(([k, v]) => p.set(k, v));
+  SS.appendTo(p);
+  return `${path}?${p.toString()}`;
+}
+function render(data) {
+  const area = document.getElementById("work-area");
+  const items = data.items || [];
+  if (!items.length) {
+    area.innerHTML = `<div class="empty-state"><div class="icon">✅</div>当前筛选（${esc(MF.getLabel())}）没有待处理事项<br><span style="font-size:13px;color:var(--text-light)">请在完成新的导入、对账或利润核算后再回来查看。</span></div>`;
+    return;
+  }
+  area.innerHTML = `<div class="work-summary"><div class="kpi-card"><div class="label">待处理记录</div><div class="value">${data.total || 0}</div><div class="sub">同一记录可能同时出现在不同业务待办中</div></div><div class="kpi-card"><div class="label">待办类型</div><div class="value">${data.item_types || 0}</div><div class="sub">按风险与影响金额已排序</div></div></div><div class="card"><div class="card-head"><h3 style="margin:0">待办列表</h3><span class="hint">点击“去处理”将保留当前时间与店铺筛选</span></div><div class="work-list">${items.map(i => `<div class="work-item ${level(i)}"><div><div class="work-title">${esc(i.title)}</div><div class="work-desc">${esc(i.description)}</div><div class="work-meta">${esc(i.store_name || data.store_scope || "当前店铺")} · ${esc(money(i.impact_amount))}</div><div class="work-actions"><a class="btn secondary" href="${esc(destination(i.href))}">去处理</a></div></div><div class="work-count">${i.count}<div class="work-count-label">条待处理</div></div></div>`).join("")}</div></div>`;
+}
+async function load() {
+  const area = document.getElementById("work-area");
+  area.innerHTML = `<div class="loading-state"><div class="spinner"></div>加载中…</div>`;
+  try { render(await API.get(`/api/work-items?${query().toString()}`)); }
+  catch (e) { area.innerHTML = `<div class="error-state"><div class="msg">${esc(e.message || "加载失败")}</div><button class="btn secondary" onclick="load()">重试</button></div>`; }
+}
+load();
+</script>
+</body>
+</html>

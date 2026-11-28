@@ -1,6 +1,7 @@
 """未匹配订单手工总成本 = 货品 + 快递。
 
-不要求先选择店铺。后续供应商成本入库并匹配后，以入库金额为准。
+不要求先选择店铺。录入后匹配状态改为手工成本，改成本和改订单字段的权限不变。
+后续供应商成本入库并匹配后，以入库金额为准。
 """
 import io
 import unittest
@@ -76,9 +77,10 @@ class TestUnmatchedOrderCost(unittest.TestCase):
         self.assertEqual(status, 200, resp)
         self.assertEqual(resp["code"], 0)
         self.assertEqual(resp["data"]["total_amount"], "15.50")
-        self.assertEqual(resp["data"]["match_status"], "unmatched_order")
+        self.assertEqual(resp["data"]["match_status"], "manual_cost")
 
         row = self._recon()
+        self.assertEqual(row["match_status"], "manual_cost")
         self.assertEqual(row["cost"]["total_amount"], "15.50")
         self.assertEqual(row["manual_cost"]["product_amount"], "10.00")
         self.assertEqual(row["manual_cost"]["courier_amount"], "5.50")
@@ -90,6 +92,12 @@ class TestUnmatchedOrderCost(unittest.TestCase):
         self.assertEqual(profit["amounts"]["product_cost"], "10.00")
         self.assertEqual(profit["amounts"]["courier_fee"], "5.50")
         self.assertEqual(profit["amounts"]["supplier_total_amount"], "15.50")
+
+        status, resp = self.admin.get(
+            "/api/reconciliation/modifiable-fields?order_id=O9001")
+        self.assertEqual(status, 200, resp)
+        self.assertEqual(resp["data"]["match_status"], "manual_cost")
+        self.assertTrue(resp["data"]["modifiable"])
 
     def test_01b_batch_two_orders(self):
         status, resp = self.admin.post("/api/reconciliation/manual-order-cost", {
@@ -120,7 +128,7 @@ class TestUnmatchedOrderCost(unittest.TestCase):
         status, resp = self.admin.get("/api/reconciliation?order_id=O9002")
         self.assertEqual(status, 200)
         row = resp["data"]["results"][0]
-        self.assertEqual(row["match_status"], "unmatched_order")
+        self.assertEqual(row["match_status"], "manual_cost")
         self.assertEqual(row["manual_cost"]["product_amount"], "3.00")
         self.assertEqual(row["manual_cost"]["courier_amount"], "4.00")
 
@@ -130,7 +138,7 @@ class TestUnmatchedOrderCost(unittest.TestCase):
         })
         self.assertEqual(status, 200)
         row = self._recon()
-        self.assertEqual(row["match_status"], "unmatched_order")
+        self.assertEqual(row["match_status"], "manual_cost")
         self.assertEqual(row["cost"]["total_amount"], "15.50")
 
     def test_03_invalid_amount_rejected(self):
@@ -181,5 +189,5 @@ class TestUnmatchedOrderCost(unittest.TestCase):
         status, resp = self.admin.get("/api/reconciliation?order_id=O9002")
         self.assertEqual(status, 200)
         other = resp["data"]["results"][0]
-        self.assertEqual(other["match_status"], "unmatched_order")
+        self.assertEqual(other["match_status"], "manual_cost")
         self.assertEqual(other["cost"]["total_amount"], "7.00")

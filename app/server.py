@@ -120,6 +120,7 @@ PUBLIC_APIS_POST = {"/api/auth/login", "/api/setup/init"}
 PAGE_ROUTES = {
     "/": "dashboard.html",
     "/dashboard": "dashboard.html",
+    "/work-items": "work_items.html",
     "/data-import": "index.html",
     "/orders": "orders.html",
     "/refund-orders": "refund_orders.html",
@@ -1224,6 +1225,8 @@ class ReconcileServer:
             return self._handle_reconciliation_modifiable_fields(handler, parsed, bundle)
         if path == "/api/summary":
             return self._handle_summary(handler, parsed, bundle)
+        if path == "/api/work-items":
+            return self._handle_work_items(handler, parsed, bundle)
         if path == "/api/profit":
             return self._handle_profit_list(handler, parsed, bundle)
         if path == "/api/profit/export":
@@ -3187,6 +3190,127 @@ class ReconcileServer:
             "latest_import_batch": latest_batch,
         }
         handler._send(ApiResponse.ok(result))
+
+    @staticmethod
+    def _work_item_amount(rows, path):
+        """汇总待办的预估影响金额；缺失金额不按 0 伪装为已知。"""
+        total = Decimal("0")
+        known = False
+        for row in rows:
+            value = row
+            for key in path:
+                value = value.get(key) if isinstance(value, dict) else None
+            if value in (None, ""):
+                continue
+            try:
+                total += Decimal(str(value))
+                known = True
+            except Exception:
+                continue
+        return (f"{total:.2f}" if known else None)
+
+    def _handle_work_items(self, handler, parsed, bundle):
+        """经营待办中心：只聚合既有业务数据，不产生或修改任何业务记录。"""
+        qs = parse_qs(parsed.query)
+        start, end = self._time_filter(qs)
+        scope = self._query_scope(handler, parsed)
+        _, _session, user = self._resolve_session(handler)
+        items = []
+
+        def add(kind, title, description, rows, href, priority, amount_path=None,
+                store_id=None, store_name=None):
+            count = len(rows) if isinstance(rows, list) else int(rows or 0)
+            if not count:
+                return
+            impact = self._work_item_amount(rows, amount_path) if amount_path else None
+            sep = "&" if "?" in href else "?"
+            href = f"{href}{sep}work_items=1"
+            items.append({
+                "kind": kind, "title": title, "description": description,
+                "count": count, "impact_amount": impact,
+                "priority": priority, "href": href,
+                "store_id": store_id, "store_name": store_name,
+            })
+
+        for b, sid, sname in scope.targets:
+            unmatched = b.reconciler.list_results(
+                start=start, end=end, match_status="unmatched_order",
+                page=1, size=10 ** 7).get("results") or []
+            add("unmatched_order", "待对账订单", "缺少可用成本，利润无法可靠计算",
+                unmatched, "/reconciliation?match_status=unmatched_order",
+                80, ("checks", "wechat_received_amount"), sid, sname)
+
+            suspected = b.reconciler.list_results(
+                start=start, end=end, match_status="suspected",
+                page=1, size=10 ** 7).get("results") or []
+            add("suspected_match", "疑似匹配待确认", "辅助规则匹配，需人工确认后才可作为可靠成本",
+                suspected, "/reconciliation?match_status=suspected",
+                60, ("checks", "wechat_received_amount"), sid, sname)
+
+            unlinked_costs = b.supplier_queries.list_costs(
+                start=start, end=end, match_status="unmatched_supplier",
+                page=1, size=10 ** 7).get("costs") or []
+            add("unmatched_cost", "未匹配供应商成本", "供应商成本尚未归属订单，请核对订单编号或商品信息",
+                unlinked_costs, "/supplier-costs?match_status=unmatched_supplier",
+                70, ("cost_breakdown", "total_amount"), sid, sname)
+
+            profit = b.profits.list_results(start=start, end=end, page=1, size=10 ** 7)
+            if not profit.get("has_calculation"):
+                summary = b.profits.get_summary(start, end)
+                if summary.get("has_orders"):
+                    add("profit_not_calculated", "待执行利润核算",
+                        "当前筛选内已有订单，尚未生成利润核算结果", [summary],
+                        "/profit", 90, ("actual_received_amount",), sid, sname)
+            else:
+                records = profit.get("results") or []
+                pending = [r for r in records
+                           if r.get("profit_status") == "pending_confirmation"]
+                add("pending_profit", "待确认利润", "退款口径或成本重复风险尚未确认",
+                    pending, "/profit?profit_status=pending_confirmation",
+                    65, ("amounts", "net_revenue"), sid, sname)
+                not_calculable = [r for r in records
+                                  if r.get("profit_status") == "not_calculable"]
+                add("not_calculable_profit", "不可计算利润", "缺少实收金额或成本数据，需先补齐业务信息",
+                    not_calculable, "/profit?profit_status=not_calculable",
+                    75, ("amounts", "net_revenue"), sid, sname)
+
+            failed_batches = b.importer.list_batches(
+                start=start, end=end, page=1, size=10 ** 7).get("batches") or []
+            failed_batches = [r for r in failed_batches
+                              if r.get("status") == "failed"
+                              or (r.get("statistics") or {}).get("error_rows", 0) > 0]
+            add("import_issue", "导入异常", "导入批次含失败或错误行，请查看明细并修正后重传",
+                failed_batches, "/data-import", 85, None, sid, sname)
+
+            # 异常详情页仅管理员可访问，成员不展示无法自行处理的待办。
+            if user.get("role") == "admin":
+                anomalies = b.anomaly_queries.list_anomalies(
+                    start=start, end=end, status="pending_review",
+                    page=1, size=10 ** 7).get("anomalies") or []
+                high = [r for r in anomalies if r.get("severity") == "high"]
+                normal = [r for r in anomalies if r.get("severity") != "high"]
+                add("high_anomaly", "高风险异常", "可能影响对账或利润结果，请优先处理",
+                    high, "/anomalies?severity=high&status=pending_review",
+                    100, None, sid, sname)
+                add("anomaly", "待处理异常", "请查看异常原因并在对应业务页面完成修复",
+                    normal, "/anomalies?status=pending_review",
+                    50, None, sid, sname)
+
+        # 高风险优先；同级别按已知影响金额、待办数量降序，确保处理顺序稳定。
+        def sort_key(item):
+            try:
+                amount = Decimal(item["impact_amount"] or "0")
+            except Exception:
+                amount = Decimal("0")
+            return (-item["priority"], -amount, -item["count"], item["title"])
+        items.sort(key=sort_key)
+        handler._send(ApiResponse.ok({
+            "items": items,
+            "total": sum(i["count"] for i in items),
+            "item_types": len(items),
+            "time_range": self._time_meta(qs),
+            "store_scope": "all" if scope.multi else scope.store_name,
+        }))
 
     def _summary_daily_trends(self, scope, start, end):
         """聚合 scope 内各店铺的按日经营趋势（多店铺按日期合并累加）。

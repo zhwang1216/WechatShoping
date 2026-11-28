@@ -12,7 +12,8 @@
 4. 重复风险：总金额在多行重复出现时禁止直接重复累加，先识别再按粒度处理；
    疑似订单级重复在粒度经人工确认前不得用于最终利润计算（usable_for_profit=False）。
 5. 人工确认：记录操作人、时间、匹配规则与修改前后值；重跑对账与重新导入均不覆盖。
-   未匹配订单可另录货品+快递作为总成本；一旦后续供应商成本入库并匹配成功，
+   未匹配订单可另录货品+快递作为总成本，匹配状态改为「手工成本」；
+   改成本、改订单字段等权限与未匹配时相同。一旦后续供应商成本入库并匹配成功，
    以入库数据为准，丢弃这笔手工金额。
 6. 对账范围：仅商品发货状态为「已发货」的订单进入对账统计（无商品发货列时按订单状态
    排除未发货/待核对，与历史数据兼容）；未发货/部分发货等不生成对账记录。
@@ -50,10 +51,14 @@ PAGE_SIZES = (20, 50, 100)
 MATCH_STATUS_LABELS = {
     "matched": "已匹配",
     "manual_confirmed": "人工确认",
+    "manual_cost": "手工成本",
     "suspected": "疑似匹配（待人工确认）",
     "unmatched_order": "未匹配订单",
     "unmatched_supplier": "未匹配成本",
 }
+# 已手工录入货品+快递，但还没有入库供货成本。仍允许继续改成本和改订单字段。
+MANUAL_ORDER_COST_STATUS = "manual_cost"
+ORDER_COST_EDITABLE_STATUSES = ("unmatched_order", MANUAL_ORDER_COST_STATUS)
 MATCH_METHOD_LABELS = {
     "main_order_id_exact": "① 主订单编号精确匹配",
     "supplier_order_id_exact": "② 订单编号精确匹配",
@@ -356,7 +361,8 @@ class ReconciliationService:
                 continue
             oid = r["order_id"]
             replaced = False
-            if (r.get("manual_cost") and r.get("match_status") == "unmatched_order"
+            if (r.get("manual_cost")
+                    and r.get("match_status") in ORDER_COST_EDITABLE_STATUSES
                     and not r.get("supplier_record_ids")):
                 wlines = orders_by_id.get(oid) or []
                 sup_records, method, rule_hit = self._auto_match(
@@ -923,10 +929,17 @@ class ReconciliationService:
         cost["lines"] = []
         rec["cost"] = cost
         rec["manual_cost"] = dict(manual)
+        rec["match_status"] = MANUAL_ORDER_COST_STATUS
+        detail = rec.get("match_detail")
+        if not isinstance(detail, dict):
+            detail = {}
+            rec["match_detail"] = detail
+        detail["rule_hit"] = "未匹配到供货成本，已手工录入货品成本与快递费"
 
     @staticmethod
     def _inherit_unmatched_manual_cost(rec, order_id, old_by_order):
-        """仍未匹配时保留手工成本。已匹配到入库成本的记录不继承。"""
+        """仍未匹配供货成本时保留手工成本，并把匹配状态标为手工成本。
+        已匹配到入库成本的记录不继承。"""
         if rec.get("match_status") != "unmatched_order":
             return
         if rec.get("supplier_record_ids"):
@@ -954,7 +967,8 @@ class ReconciliationService:
     def set_unmatched_order_costs(self, items, operator="admin"):
         """一次写入多笔未匹配订单的货品+快递。任一笔不合法则整批不写。
 
-        不创建供应商记录，匹配状态保持未匹配。
+        不创建供应商记录。有手工成本后匹配状态改为手工成本，
+        继续修改成本和订单字段的权限与未匹配时相同。
         之后若供应商成本入库并匹配到其中某单，重跑对账时该单以入库金额为准。
         """
         planned, results = self._plan_unmatched_order_costs(items, operator)
@@ -1006,7 +1020,7 @@ class ReconciliationService:
                 raise ModifyRejectedError(
                     f"订单 {order_id} 还没有对账记录，请先执行对账",
                     data={"order_id": order_id})
-            if rec.get("match_status") != "unmatched_order" \
+            if rec.get("match_status") not in ORDER_COST_EDITABLE_STATUSES \
                     or rec.get("supplier_record_ids"):
                 raise ModifyRejectedError(
                     f"订单 {order_id} 已有入库成本，不能再手工修改总成本",
@@ -1051,6 +1065,7 @@ class ReconciliationService:
                 rec, ["manual_cost.product_amount", "manual_cost.courier_amount",
                       "manual_cost.total_amount"], operator)
             rec["updated_at"] = now
+            item["summary"]["match_status"] = rec.get("match_status")
         return planned, results
 
     def get_modifiable_fields(self, order_id):
@@ -1065,8 +1080,8 @@ class ReconciliationService:
                     if r.get("record_type") == "order_match"
                     and r.get("record_id") == "match_" + order_id), None)
         match_status = rec.get("match_status") if rec else None
-        modifiable = match_status in (None, "unmatched_order", "suspected",
-                                      "unmatched_supplier")
+        modifiable = match_status in (None, *ORDER_COST_EDITABLE_STATUSES,
+                                      "suspected", "unmatched_supplier")
 
         def field_info(field_path, spec):
             top, _, sub = field_path.partition(".")
@@ -1677,7 +1692,8 @@ class ReconciliationService:
     @staticmethod
     def _stats_of(rows):
         stats = {
-            "total": len(rows), "matched": 0, "manual_confirmed": 0, "suspected": 0,
+            "total": len(rows), "matched": 0, "manual_confirmed": 0,
+            "manual_cost": 0, "suspected": 0,
             "unmatched_order": 0, "unmatched_supplier": 0, "duplicate_risk": 0,
             "profit_blocked": 0,
         }

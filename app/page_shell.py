@@ -13,6 +13,7 @@ SHELL_TOKEN = b"<!--@app-shell-->"
 # 页面文件 -> 侧边栏高亮路由（与 app.server.PAGE_ROUTES 的语义路由一致）
 PAGE_FILE_ACTIVE_ROUTE = {
     "dashboard.html": "/dashboard",
+    "work_items.html": "/work-items",
     "index.html": "/data-import",
     "orders.html": "/orders",
     "refund_orders.html": "/refund-orders",
@@ -30,6 +31,7 @@ PAGE_FILE_ACTIVE_ROUTE = {
 # 业务菜单：语义路由、文案（顺序即全站固定顺序）
 NAV_ITEMS = [
     ("/dashboard", "经营总览"),
+    ("/work-items", "经营待办"),
     ("/data-import", "数据导入"),
     ("/monthly-profit", "每月盈利"),
     ("/reconciliation", "对账成本"),

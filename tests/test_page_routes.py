@@ -15,6 +15,7 @@ from tests.http_client import TestEnv
 
 NAV_ORDER = [
     ("/dashboard", "经营总览"),
+    ("/work-items", "经营待办"),
     ("/data-import", "数据导入"),
     ("/monthly-profit", "每月盈利"),
     ("/reconciliation", "对账成本"),
@@ -32,10 +33,11 @@ MGMT_ORDER = [
     ("/users", "用户管理"),
 ]
 
-EXPECTED_LINKS = NAV_ORDER[:8] + MGMT_ORDER + NAV_ORDER[8:]
+EXPECTED_LINKS = NAV_ORDER[:9] + MGMT_ORDER + NAV_ORDER[9:]
 
 PAGE_FEATURES = {
     "/dashboard": "经营总览",
+    "/work-items": "经营待办",
     "/data-import": "数据导入",
     "/orders": "普通订单",
     "/refund-orders": "退款订单",
@@ -155,7 +157,7 @@ class TestPageRoutes(unittest.TestCase):
         且不含异常处理/操作日志（仅 admin 可见）"""
         member = self.env.create_user_client(
             "route_member", "Member123456", store_name="路由测试店铺")
-        member_nav = NAV_ORDER[:8]
+        member_nav = NAV_ORDER[:9]
         for path, _ in member_nav:
             with self.subTest(path=path):
                 status, body, _ = member.get_page(path)
